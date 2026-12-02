@@ -42,6 +42,7 @@ from app.services.notify import Notifier
 # Segnali silenziosi degli ospiti durante il live (in memoria)
 from app.core import live_signals
 from app.core import live_moments
+from app.core import live_cohosts
 from app.core.supabase_auth import user_id_from_bearer
 from pydantic import BaseModel
 
@@ -553,6 +554,7 @@ def end_session_endpoint(
 
     live_signals.forget(str(session.id))
     live_moments.forget(str(session.id))
+    live_cohosts.forget(str(session.id))
 
     return {"ok": True}
 
@@ -615,7 +617,10 @@ _MOMENT_URL_PREFIXES = tuple(
 )
 
 
-def _guide_session_or_403(db: Session, session_id: str, authorization: str | None) -> SessionModel:
+def _session_and_role_or_403(
+    db: Session, session_id: str, authorization: str | None, allow_cohost: bool = True
+) -> tuple[SessionModel, str]:
+    """La sessione e chi chiama: "guide" (principale) o "cohost" (seconda guida)."""
     try:
         sid = uuid.UUID(session_id)
     except ValueError:
@@ -623,11 +628,22 @@ def _guide_session_or_403(db: Session, session_id: str, authorization: str | Non
     session = db.query(SessionModel).filter(SessionModel.id == sid).first()
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
-    guide_uid = getattr(session, "guide_user_id", None)
     caller = user_id_from_bearer(authorization)
-    if not guide_uid or not caller or str(guide_uid) != str(caller):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the guide")
-    return session
+    guide_uid = getattr(session, "guide_user_id", None)
+    if caller and guide_uid and str(guide_uid) == str(caller):
+        return session, "guide"
+    if allow_cohost and caller and live_cohosts.cohost_uid(str(session.id)) == str(caller):
+        return session, "cohost"
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the guide")
+
+
+def _guide_session_or_403(db: Session, session_id: str, authorization: str | None) -> SessionModel:
+    """Guida principale o seconda guida."""
+    return _session_and_role_or_403(db, session_id, authorization)[0]
+
+
+def _session_live(session: SessionModel) -> bool:
+    return bool(session.is_active) and session.expires_at > datetime.utcnow()
 
 
 @router.post("/sessions/{session_id}/moment", summary="La guida mostra una foto agli ospiti")
@@ -638,7 +654,7 @@ def set_session_moment(
     authorization: str | None = Header(default=None),
 ):
     session = _guide_session_or_403(db, session_id, authorization)
-    if not session.is_active or session.expires_at <= datetime.utcnow():
+    if not _session_live(session):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
     url = (body.image_url or "").strip()
     if not url.startswith(_MOMENT_URL_PREFIXES) or len(url) > 500:
@@ -656,6 +672,87 @@ def clear_session_moment(
 ):
     session = _guide_session_or_403(db, session_id, authorization)
     live_moments.clear(str(session.id))
+    return {"ok": True}
+
+
+# =====================================================================
+# DUE GUIDE NELLO STESSO TOUR (2026-12-02)
+# La principale crea un codice; la seconda guida (con account) entra e riceve
+# il permesso di parlare. Ognuna dice se è in onda, l'altra lo vede nello stato.
+# =====================================================================
+@router.post("/sessions/{session_id}/cohost-invite", summary="Codice per invitare una seconda guida")
+def cohost_invite(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session, _ = _session_and_role_or_403(db, session_id, authorization, allow_cohost=False)
+    if not _session_live(session):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
+    return {"code": live_cohosts.invite(str(session.id))}
+
+
+@router.post("/cohost/join", summary="La seconda guida entra nel tour con il codice")
+def cohost_join(
+    code: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    caller = user_id_from_bearer(authorization)
+    if not caller:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Sign in required")
+    sid = live_cohosts.session_for_code(code)
+    if not sid:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Code not found")
+    session = db.query(SessionModel).filter(SessionModel.id == uuid.UUID(sid)).first()
+    if session is None or not _session_live(session):
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="Session expired")
+    if str(getattr(session, "guide_user_id", None) or "") == str(caller):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Same guide")
+    if not live_cohosts.join(sid, str(caller)):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Cohost already present")
+    remaining = max(60, int((session.expires_at - datetime.utcnow()).total_seconds()))
+    try:
+        log_event(db, "cohost_joined", f"user={caller}", session_id=sid)
+    except Exception:
+        pass
+    return {
+        "session_id": sid,
+        "pin": session.pin,
+        "max_listeners": session.max_listeners,
+        "remaining_seconds": remaining,
+        # Seconda guida: anche lei trasmette (publisher)
+        "agora_token": generate_rtc_token(
+            channel_name=session.pin, uid=0, role=ROLE_PUBLISHER, expire_seconds=remaining
+        ),
+    }
+
+
+@router.post("/sessions/{session_id}/cohost-leave", summary="La seconda guida esce")
+def cohost_leave(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session, role = _session_and_role_or_403(db, session_id, authorization)
+    if role == "cohost":
+        live_cohosts.leave(str(session.id))
+    return {"ok": True}
+
+
+class OnAirIn(BaseModel):
+    on_air: bool
+
+
+@router.post("/sessions/{session_id}/on-air", summary="Guida o seconda guida: in onda / in pausa")
+def set_on_air(
+    session_id: str,
+    body: OnAirIn,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session, role = _session_and_role_or_403(db, session_id, authorization)
+    live_cohosts.set_on_air(str(session.id), role, body.on_air)
     return {"ok": True}
 
 
@@ -703,6 +800,8 @@ def get_session_status_endpoint(
         "signals_total": live_signals.totals(str(session.id)),
         # "Guardate qui": la foto che la guida sta mostrando (o null)
         "moment": live_moments.get(str(session.id)),
+        # Due guide: invito, seconda guida collegata, chi è in onda
+        "cohost": live_cohosts.status(str(session.id)),
     }
 
 
