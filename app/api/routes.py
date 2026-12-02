@@ -41,6 +41,7 @@ from app.services.notify import Notifier
 
 # Segnali silenziosi degli ospiti durante il live (in memoria)
 from app.core import live_signals
+from app.core import live_moments
 from app.core.supabase_auth import user_id_from_bearer
 from pydantic import BaseModel
 
@@ -551,6 +552,7 @@ def end_session_endpoint(
     )
 
     live_signals.forget(str(session.id))
+    live_moments.forget(str(session.id))
 
     return {"ok": True}
 
@@ -589,6 +591,71 @@ def send_listener_signal(listener_id: str, body: SignalIn, db: Session = Depends
 @router.post("/sessions/{session_id}/signals/clear", summary="La guida azzera i segnali visti")
 def clear_session_signals(session_id: str, body: SignalClearIn | None = None):
     live_signals.clear(session_id, body.kind if body else None)
+    return {"ok": True}
+
+
+# =====================================================================
+# "GUARDATE QUI" (2026-12-02)
+# La guida manda una foto durante il live; gli ospiti la vedono nello stato
+# della sessione ("moment"). Solo la guida collegata al live può farlo.
+# =====================================================================
+class MomentIn(BaseModel):
+    image_url: str
+    caption: str | None = None
+
+
+# Le foto arrivano solo dal nostro archivio (Cloudflare R2 di Itinerarium).
+_MOMENT_URL_PREFIXES = tuple(
+    p.strip()
+    for p in (
+        os.getenv("MOMENT_URL_PREFIXES")
+        or "https://pub-71a54c00e42d42d9a23abfde0a5d19c0.r2.dev/"
+    ).split(",")
+    if p.strip()
+)
+
+
+def _guide_session_or_403(db: Session, session_id: str, authorization: str | None) -> SessionModel:
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    session = db.query(SessionModel).filter(SessionModel.id == sid).first()
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    guide_uid = getattr(session, "guide_user_id", None)
+    caller = user_id_from_bearer(authorization)
+    if not guide_uid or not caller or str(guide_uid) != str(caller):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the guide")
+    return session
+
+
+@router.post("/sessions/{session_id}/moment", summary="La guida mostra una foto agli ospiti")
+def set_session_moment(
+    session_id: str,
+    body: MomentIn,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    if not session.is_active or session.expires_at <= datetime.utcnow():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
+    url = (body.image_url or "").strip()
+    if not url.startswith(_MOMENT_URL_PREFIXES) or len(url) > 500:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image")
+    caption = (body.caption or "").strip()[:120] or None
+    moment = live_moments.set_moment(str(session.id), url, caption)
+    return {"ok": True, "moment": moment}
+
+
+@router.delete("/sessions/{session_id}/moment", summary="La guida toglie la foto")
+def clear_session_moment(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    live_moments.clear(str(session.id))
     return {"ok": True}
 
 
@@ -634,6 +701,8 @@ def get_session_status_endpoint(
         "signals": live_signals.counts(str(session.id)),
         # Totali dall'inizio (riepilogo di fine tour)
         "signals_total": live_signals.totals(str(session.id)),
+        # "Guardate qui": la foto che la guida sta mostrando (o null)
+        "moment": live_moments.get(str(session.id)),
     }
 
 
