@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timedelta
 
 import uuid
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, Request, Header
 from sqlalchemy.orm import Session
@@ -43,6 +44,7 @@ from app.services.notify import Notifier
 from app.core import live_signals
 from app.core import live_moments
 from app.core import live_cohosts
+from app.core import live_meetups
 from app.core.supabase_auth import user_id_from_bearer
 from pydantic import BaseModel
 
@@ -555,6 +557,7 @@ def end_session_endpoint(
     live_signals.forget(str(session.id))
     live_moments.forget(str(session.id))
     live_cohosts.forget(str(session.id))
+    live_meetups.forget(str(session.id))
 
     return {"ok": True}
 
@@ -757,6 +760,79 @@ def set_on_air(
 
 
 # =====================================================================
+# RITROVO E "DOV'È IL GRUPPO?" (2026-12-02)
+# =====================================================================
+def _valid_coords(lat: float, lng: float) -> bool:
+    return -90 <= lat <= 90 and -180 <= lng <= 180 and not (lat == 0 and lng == 0)
+
+
+class MeetupIn(BaseModel):
+    lat: float
+    lng: float
+    minutes: int
+    note: str | None = None
+
+
+@router.post("/sessions/{session_id}/meetup", summary="La guida fissa un ritrovo")
+def set_meetup(
+    session_id: str,
+    body: MeetupIn,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    if not _session_live(session):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
+    if not _valid_coords(body.lat, body.lng) or not (1 <= body.minutes <= 120):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid meetup")
+    note = (body.note or "").strip()[:100] or None
+    return {"ok": True, "meetup": live_meetups.set_meetup(str(session.id), body.lat, body.lng, body.minutes, note)}
+
+
+@router.delete("/sessions/{session_id}/meetup", summary="La guida toglie il ritrovo")
+def clear_meetup(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    live_meetups.clear_meetup(str(session.id))
+    return {"ok": True}
+
+
+class LocationIn(BaseModel):
+    lat: float
+    lng: float
+
+
+@router.post("/sessions/{session_id}/guide-location", summary="La guida condivide dove si trova")
+def set_guide_location(
+    session_id: str,
+    body: LocationIn,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    if not _session_live(session):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
+    if not _valid_coords(body.lat, body.lng):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid location")
+    live_meetups.set_location(str(session.id), body.lat, body.lng)
+    return {"ok": True}
+
+
+@router.delete("/sessions/{session_id}/guide-location", summary="La guida smette di condividere la posizione")
+def clear_guide_location(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    live_meetups.clear_location(str(session.id))
+    return {"ok": True}
+
+
+# =====================================================================
 # SESSION STATUS (polling guida)
 # =====================================================================
 @router.get(
@@ -802,6 +878,10 @@ def get_session_status_endpoint(
         "moment": live_moments.get(str(session.id)),
         # Due guide: invito, seconda guida collegata, chi è in onda
         "cohost": live_cohosts.status(str(session.id)),
+        # Ritrovo e posizione della guida (se la condivide), con l'ora del server
+        "meetup": live_meetups.get_meetup(str(session.id)),
+        "guide_location": live_meetups.get_location(str(session.id)),
+        "server_time": time.time(),
     }
 
 
