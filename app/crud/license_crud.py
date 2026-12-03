@@ -25,6 +25,29 @@ def get_license_by_code(db: Session, code: str) -> Optional[License]:
     return db.query(License).filter(License.code == code).first()
 
 
+def get_live_session_for_license(db: Session, lic: License) -> Optional[SessionModel]:
+    """
+    Il tour di questa licenza ancora in corso (attivo e non scaduto), se c'è.
+
+    Serve al RIENTRO DELLA GUIDA: se l'app viene chiusa per sbaglio (es. tolta
+    dalle app recenti) la guida reinserisce la stessa licenza e ritrova lo
+    STESSO tour, con lo stesso PIN e gli ospiti ancora collegati, invece di
+    "Licenza già usata".
+    """
+    if getattr(lic, "revoked_at", None) is not None:
+        return None
+    return (
+        db.query(SessionModel)
+        .filter(
+            SessionModel.license_id == lic.id,
+            SessionModel.is_active.is_(True),
+            SessionModel.expires_at > utcnow(),
+        )
+        .order_by(SessionModel.started_at.desc())
+        .first()
+    )
+
+
 def activate_license(
     db: Session,
     code: str,
@@ -58,8 +81,14 @@ def activate_license(
 
     # Caso: licenza già attivata in passato ma non più attiva
     # -> per la nostra regola commerciale, la trattiamo come "già usata".
+    # TRANNE se il suo tour è ancora in corso: è un rientro della guida
+    # (app chiusa per sbaglio) e la lasciamo passare.
     if activated_at is not None and not is_active:
-        return None, "license_used"
+        live = get_live_session_for_license(db, lic)
+        if live is None:
+            return None, "license_used"
+        remaining = max(0, int((live.expires_at - now).total_seconds() / 60.0))
+        return lic, remaining
 
     # Prima attivazione: la licenza non era mai stata attivata
     if activated_at is None:
@@ -108,6 +137,13 @@ def start_session_for_license(
       (consumata) secondo la regola "una licenza = un tour secco".
     """
     now = utcnow()
+
+    # Rientro della guida: il tour di questa licenza è ancora in corso →
+    # restituiamo LO STESSO tour (stesso PIN, ospiti ancora collegati).
+    live = get_live_session_for_license(db, license_obj)
+    if live is not None:
+        live.resumed = True  # attributo solo in memoria, letto dall'endpoint
+        return live, None
 
     # check license attiva e marcata come attivata
     if not getattr(license_obj, "is_active", False) or not getattr(license_obj, "activated_at", None):

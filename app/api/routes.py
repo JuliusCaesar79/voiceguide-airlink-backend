@@ -292,9 +292,12 @@ def start_session_endpoint(
         sc, msg = mapping.get(err, (status.HTTP_500_INTERNAL_SERVER_ERROR, err))
         raise HTTPException(status_code=sc, detail=msg)
 
-    # Guida collegata al live (solo se il token del suo account è valido)
+    resumed = bool(getattr(session, "resumed", False))
+
+    # Guida collegata al live (solo se il token del suo account è valido).
+    # Al rientro non cambiamo la guida già registrata.
     guide_uid = user_id_from_bearer(authorization)
-    if guide_uid:
+    if guide_uid and not (resumed and getattr(session, "guide_user_id", None)):
         try:
             session.guide_user_id = guide_uid
             db.add(session)
@@ -303,6 +306,21 @@ def start_session_endpoint(
         except Exception:
             db.rollback()
             logger.exception("guide_user_id non salvato per la sessione %s", session.id)
+
+    if resumed:
+        # Rientro della guida nello stesso tour: nuovo token, nessuna notifica
+        try:
+            log_event(db, "session_resumed", f"pin={session.pin}", session_id=str(session.id))
+        except Exception:
+            pass
+        remaining_seconds = max(60, int((session.expires_at - datetime.utcnow()).total_seconds()))
+        session.agora_token = generate_rtc_token(
+            channel_name=session.pin,
+            uid=0,
+            role=ROLE_PUBLISHER,
+            expire_seconds=remaining_seconds,
+        )
+        return session
 
     try:
         log_event(
