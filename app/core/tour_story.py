@@ -55,19 +55,30 @@ def remove_photo(db: Session, session: SessionModel, url: str) -> None:
     _save(db, session, [p for p in _photos(session) if p["url"] != url])
 
 
+def _utc(d: datetime | None) -> datetime | None:
+    """
+    Data in UTC senza fuso. Nel database vero listeners.left_at ha il fuso
+    (timestamptz), le altre colonne no: senza questo passaggio il confronto
+    fallisce e la cartolina non arriva a chi risulta uscito.
+    """
+    if d is None or d.tzinfo is None:
+        return d
+    return d.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _epoch(d: datetime) -> float:
-    """Le date nel database sono UTC senza fuso."""
+    """d: UTC senza fuso (vedi _utc)."""
     return d.replace(tzinfo=timezone.utc).timestamp()
 
 
 def build(session: SessionModel, listener: ListenerModel | None) -> dict:
     now = datetime.utcnow()
-    end = min(session.ended_at or now, session.expires_at, now)
+    end = min(_utc(session.ended_at) or now, _utc(session.expires_at), now)
     # Chi è uscito prima: racconto fino alla sua uscita
     if listener is not None and listener.left_at:
-        end = min(end, listener.left_at)
+        end = min(end, _utc(listener.left_at))
     # Durata per l'ospite: da quando è entrato, non da quando esiste il PIN
-    start = listener.joined_at if listener is not None else session.started_at
+    start = _utc(listener.joined_at if listener is not None else session.started_at)
     end_s = _epoch(end)
     return {
         "guide_name": session.guide_name,
