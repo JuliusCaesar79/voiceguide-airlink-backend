@@ -45,6 +45,7 @@ from app.core import live_signals
 from app.core import live_moments
 from app.core import live_cohosts
 from app.core import live_meetups
+from app.core import live_rollcall
 from app.core.supabase_auth import user_id_from_bearer
 from pydantic import BaseModel
 
@@ -576,6 +577,7 @@ def end_session_endpoint(
     live_moments.forget(str(session.id))
     live_cohosts.forget(str(session.id))
     live_meetups.forget(str(session.id))
+    live_rollcall.forget(str(session.id))
 
     return {"ok": True}
 
@@ -851,6 +853,55 @@ def clear_guide_location(
 
 
 # =====================================================================
+# "CI SIAMO TUTTI?" (2026-12-26)
+# La guida fa l'appello, l'ospite tocca "Ci sono", la guida vede il conto.
+# =====================================================================
+def _connected_ids(session: SessionModel) -> set[str]:
+    return {str(l.id) for l in session.listeners if l.is_connected}
+
+
+@router.post("/sessions/{session_id}/rollcall", summary="La guida fa l'appello")
+def start_rollcall(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    if not _session_live(session):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Session not active")
+    return {"ok": True, "rollcall": live_rollcall.start(str(session.id), _connected_ids(session))}
+
+
+@router.delete("/sessions/{session_id}/rollcall", summary="La guida chiude l'appello")
+def end_rollcall(
+    session_id: str,
+    db: Session = Depends(get_db),
+    authorization: str | None = Header(default=None),
+):
+    session = _guide_session_or_403(db, session_id, authorization)
+    live_rollcall.forget(str(session.id))
+    return {"ok": True}
+
+
+class PresentIn(BaseModel):
+    rollcall_id: int
+
+
+@router.post("/listeners/{listener_id}/present", summary="L'ospite risponde all'appello")
+def answer_rollcall(listener_id: str, body: PresentIn, db: Session = Depends(get_db)):
+    try:
+        lid = uuid.UUID(listener_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Listener not found")
+    listener = db.query(ListenerModel).filter(ListenerModel.id == lid).first()
+    if listener is None or not listener.is_connected:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Listener not found")
+    if not live_rollcall.answer(str(listener.session_id), body.rollcall_id, str(listener.id)):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Rollcall closed")
+    return {"ok": True}
+
+
+# =====================================================================
 # SESSION STATUS (polling guida)
 # =====================================================================
 @router.get(
@@ -859,6 +910,7 @@ def clear_guide_location(
 )
 def get_session_status_endpoint(
     session_id: str,
+    listener_id: str | None = None,
     db: Session = Depends(get_db),
 ):
     session = (
@@ -899,6 +951,9 @@ def get_session_status_endpoint(
         # Ritrovo e posizione della guida (se la condivide), con l'ora del server
         "meetup": live_meetups.get_meetup(str(session.id)),
         "guide_location": live_meetups.get_location(str(session.id)),
+        # "Ci siamo tutti?": solo i numeri (o null). L'ospite passa listener_id:
+        # così la guida sa quanti telefoni hanno ricevuto l'appello
+        "rollcall": live_rollcall.get(str(session.id), _connected_ids(session), listener_id),
         "server_time": time.time(),
     }
 
