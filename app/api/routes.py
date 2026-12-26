@@ -46,7 +46,8 @@ from app.core import live_moments
 from app.core import live_cohosts
 from app.core import live_meetups
 from app.core import live_rollcall
-from app.core.supabase_auth import user_id_from_bearer
+from app.core import tour_story
+from app.core.supabase_auth import guide_from_bearer, user_id_from_bearer
 from pydantic import BaseModel
 
 # Event Bus (best-effort)
@@ -297,10 +298,12 @@ def start_session_endpoint(
 
     # Guida collegata al live (solo se il token del suo account è valido).
     # Al rientro non cambiamo la guida già registrata.
-    guide_uid = user_id_from_bearer(authorization)
-    if guide_uid and not (resumed and getattr(session, "guide_user_id", None)):
+    guide = guide_from_bearer(authorization)
+    if guide and not (resumed and getattr(session, "guide_user_id", None)):
         try:
-            session.guide_user_id = guide_uid
+            session.guide_user_id = guide["id"]
+            session.guide_name = guide["name"]
+            session.guide_greeting = guide["greeting"]
             db.add(session)
             db.commit()
             db.refresh(session)
@@ -684,6 +687,7 @@ def set_session_moment(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid image")
     caption = (body.caption or "").strip()[:120] or None
     moment = live_moments.set_moment(str(session.id), url, caption)
+    tour_story.add_photo(db, session, url)
     return {"ok": True, "moment": moment}
 
 
@@ -694,8 +698,38 @@ def clear_session_moment(
     authorization: str | None = Header(default=None),
 ):
     session = _guide_session_or_403(db, session_id, authorization)
+    current = live_moments.get(str(session.id))
     live_moments.clear(str(session.id))
+    # "Togli" = non doveva esserci: via anche dal Racconto. "Cambia" invece la lascia.
+    if current:
+        tour_story.remove_photo(db, session, current["url"])
     return {"ok": True}
+
+
+# =====================================================================
+# RACCONTO DEL TOUR (2026-12-26)
+# La cartolina che l'ospite vede quando il tour finisce o quando esce.
+# =====================================================================
+@router.get("/sessions/{session_id}/story", summary="Racconto del tour (ospite, a fine tour)")
+def get_tour_story(session_id: str, listener_id: str | None = None, db: Session = Depends(get_db)):
+    try:
+        sid = uuid.UUID(session_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    session = db.query(SessionModel).filter(SessionModel.id == sid).first()
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+    listener = None
+    if listener_id:
+        try:
+            listener = (
+                db.query(ListenerModel)
+                .filter(ListenerModel.id == uuid.UUID(listener_id), ListenerModel.session_id == sid)
+                .first()
+            )
+        except ValueError:
+            listener = None
+    return tour_story.build(session, listener)
 
 
 # =====================================================================

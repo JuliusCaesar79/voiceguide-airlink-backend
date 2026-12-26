@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     Column,
     String,
+    Text,
     Integer,
     Boolean,
     DateTime,
@@ -65,6 +66,12 @@ class Session(Base):
     # Account della guida (id utente Supabase) se il live è partito dall'app
     # con l'accesso fatto: serve a recensioni e "Segui la guida".
     guide_user_id = Column(String(36), nullable=True)
+
+    # Racconto del tour (2026-12-26): nome e saluto della guida all'avvio e le
+    # foto mostrate con "Guardate qui" (JSON: [{"url", "at"}]).
+    guide_name = Column(String(120), nullable=True)
+    guide_greeting = Column(String(300), nullable=True)
+    story_photos = Column(Text, nullable=True)
 
     # --- RELAZIONI -----------------------------------------------------
     # Backref verso License
