@@ -15,6 +15,7 @@ from app.services.event_bus import retry_failed_events
 # 🆕 Logica auto-close sessioni
 from app.core.session_end import close_all_expired_sessions
 from app.core.utils import log_event
+from app.core.deleted_accounts import enabled as cleanup_enabled, forget_deleted_guides
 
 # 🆕 Kill Switch Agora (internal)
 from app.routers.admin_agora import disband_channel_internal
@@ -113,6 +114,30 @@ async def _auto_close_loop(app: FastAPI) -> None:
 
 
 # ---------------------------------------------------------------------
+# LOOP 3: DATI DELLE GUIDE CHE HANNO ELIMINATO L'ACCOUNT (una volta al giorno)
+# ---------------------------------------------------------------------
+def _forget_deleted_guides_once() -> None:
+    db: Session = SessionLocal()
+    try:
+        apply = cleanup_enabled()
+        result = forget_deleted_guides(db, apply=apply)
+        logger.info("[account-eliminati] attiva=%s %s", apply, result)
+    finally:
+        db.close()
+
+
+async def _deleted_accounts_loop() -> None:
+    await asyncio.sleep(300)
+    while True:
+        try:
+            # In un thread: chiamate di rete e database non bloccano le dirette
+            await asyncio.to_thread(_forget_deleted_guides_once)
+        except Exception:
+            logger.exception("[account-eliminati] giro non riuscito")
+        await asyncio.sleep(24 * 3600)
+
+
+# ---------------------------------------------------------------------
 # AVVIO / ARRESTO SCHEDULER
 # ---------------------------------------------------------------------
 def start_scheduler(app: FastAPI) -> None:
@@ -134,6 +159,9 @@ def start_scheduler(app: FastAPI) -> None:
         print("[auto-close] scheduler started (auto-close loop)")
         logger.info("[auto-close] scheduler started (auto-close loop)")
 
+    if getattr(app.state, "deleted_accounts_task", None) is None:
+        app.state.deleted_accounts_task = loop.create_task(_deleted_accounts_loop())
+
 
 async def stop_scheduler(app: FastAPI) -> None:
     retry_task: Optional[asyncio.Task] = getattr(app.state, "retry_task", None)
@@ -146,6 +174,15 @@ async def stop_scheduler(app: FastAPI) -> None:
         app.state.retry_task = None
         print("[scheduler] stopped (retry loop)")
         logger.info("[scheduler] stopped (retry loop)")
+
+    deleted_task: Optional[asyncio.Task] = getattr(app.state, "deleted_accounts_task", None)
+    if deleted_task is not None:
+        deleted_task.cancel()
+        try:
+            await deleted_task
+        except asyncio.CancelledError:
+            pass
+        app.state.deleted_accounts_task = None
 
     auto_task: Optional[asyncio.Task] = getattr(app.state, "auto_close_task", None)
     if auto_task is not None:
